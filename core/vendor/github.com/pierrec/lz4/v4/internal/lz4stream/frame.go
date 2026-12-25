@@ -24,13 +24,16 @@ func NewFrame() *Frame {
 }
 
 type Frame struct {
-	buf        [15]byte // frame descriptor needs at most 2(flags)+8(size)+4(dict id)+1(checksum)=15 bytes
+	buf        [19]byte // the magic number and frame descriptor take at most 4+2(flags)+8(size)+4(dict id)+1(checksum)=19 bytes
 	Magic      uint32
 	Descriptor FrameDescriptor
 	Blocks     Blocks
 	Checksum   uint32
 	checksum   xxh32.XXHZero
 	size       uint64 // uncompressed bytes read or written so far, checked against Descriptor.ContentSize
+	// Next is the magic number of the frame after a legacy frame, already
+	// read as the legacy frame's end. Reset clears it.
+	Next uint32
 }
 
 // unexpectedEOF is for reads that must not hit the end of the source,
@@ -46,8 +49,10 @@ func unexpectedEOF(err error) error {
 // The Descriptor configuration is not modified.
 func (f *Frame) Reset(num int) {
 	f.Magic = 0
+	f.Next = 0
 	f.Descriptor.Checksum = 0
-	f.Descriptor.ContentSize = 0
+	// ContentSize is kept: it is a Writer option, and readers only use it
+	// when the descriptor they parsed has the size flag.
 	_ = f.Blocks.close(f, num)
 	f.Checksum = 0
 }
@@ -81,7 +86,7 @@ func (f *Frame) CloseW(dst io.Writer, num int) error {
 	if f.Descriptor.Flags.ContentChecksum() {
 		buf = f.checksum.Sum(buf)
 	}
-	_, err := dst.Write(buf)
+	_, err := WriteAll(dst, buf)
 	return err
 }
 
@@ -106,13 +111,15 @@ func (f *Frame) ParseHeaders(src io.Reader) error {
 
 newFrame:
 	var err error
-	if f.Magic, err = f.readUint32(src); err != nil {
-		return err
+	if f.Magic, f.Next = f.Next, 0; f.Magic == 0 {
+		if f.Magic, err = f.readUint32(src); err != nil {
+			return err
+		}
 	}
 	switch m := f.Magic; {
 	case m == frameMagic || m == frameMagicLegacy:
 	// All 16 values of frameSkipMagic are valid.
-	case m>>8 == frameSkipMagic>>8:
+	case m>>4 == frameSkipMagic>>4:
 		skip, err := f.readUint32(src)
 		if err != nil {
 			return unexpectedEOF(err)
@@ -132,8 +139,10 @@ newFrame:
 	return nil
 }
 
-func (f *Frame) InitR(src io.Reader, num int) (chan []byte, error) {
-	return f.Blocks.initR(f, num, src)
+// InitR starts reading the frame's blocks. With num > 1, the blocks must be
+// independent, and each is decoded with dict, which must not change.
+func (f *Frame) InitR(src io.Reader, num int, dict []byte) (chan []byte, error) {
+	return f.Blocks.initR(f, num, src, dict)
 }
 
 func (f *Frame) CloseR(src io.Reader) (err error) {
@@ -155,7 +164,9 @@ func (f *Frame) CloseR(src io.Reader) (err error) {
 			return fmt.Errorf("%w: got %x; expected %x", lz4errors.ErrInvalidFrameChecksum, c, f.Checksum)
 		}
 	}
-	if f.Descriptor.Flags.Size() && read.size != f.Descriptor.ContentSize {
+	// A declared size of 0 means unknown, as in the C library: releases up to
+	// v4.1.30 wrote it for data of any size after SizeOption and Reset.
+	if f.Descriptor.Flags.Size() && f.Descriptor.ContentSize != 0 && read.size != f.Descriptor.ContentSize {
 		return fmt.Errorf("%w: got %d; expected %d", lz4errors.ErrInvalidContentSize, read.size, f.Descriptor.ContentSize)
 	}
 	return nil
@@ -164,6 +175,7 @@ func (f *Frame) CloseR(src io.Reader) (err error) {
 type FrameDescriptor struct {
 	Flags       DescriptorFlags
 	ContentSize uint64
+	DictID      uint32 // read from the descriptor if Flags.DictID()
 	Checksum    uint8
 }
 
@@ -186,14 +198,16 @@ func (fd *FrameDescriptor) Write(f *Frame, dst io.Writer) error {
 		binary.LittleEndian.PutUint16(buf[4:], uint16(fd.Flags))
 
 		if fd.Flags.Size() {
-			buf = buf[:4+2+8]
-			binary.LittleEndian.PutUint64(buf[4+2:], fd.ContentSize)
+			buf = binary.LittleEndian.AppendUint64(buf, fd.ContentSize)
+		}
+		if fd.Flags.DictID() {
+			buf = binary.LittleEndian.AppendUint32(buf, fd.DictID)
 		}
 		fd.Checksum = descriptorChecksum(buf[4:])
 		buf = append(buf, fd.Checksum)
 	}
 
-	_, err := dst.Write(buf)
+	_, err := WriteAll(dst, buf)
 	return err
 }
 
@@ -214,7 +228,7 @@ func (fd *FrameDescriptor) initR(f *Frame, src io.Reader) error {
 	if fd.Flags.Size() {
 		extra += 8
 	}
-	if fd.Flags.dictID() {
+	if fd.Flags.DictID() {
 		extra += 4
 	}
 	if extra > 0 {
@@ -238,10 +252,9 @@ func (fd *FrameDescriptor) initR(f *Frame, src io.Reader) error {
 	if fd.Flags&descriptorReserved != 0 {
 		return fmt.Errorf("%w: reserved bits %#04x set", lz4errors.ErrInvalidFrameDescriptor, uint16(fd.Flags&descriptorReserved))
 	}
-	if fd.Flags.dictID() {
-		// Frame dictionaries are not supported: decoding without one would
-		// produce garbage.
-		return fmt.Errorf("%w: dictionary ID %#x", lz4errors.ErrInvalidFrameDescriptor, binary.LittleEndian.Uint32(buf[len(buf)-4:]))
+	fd.DictID = 0
+	if fd.Flags.DictID() {
+		fd.DictID = binary.LittleEndian.Uint32(buf[len(buf)-4:])
 	}
 	if idx := fd.Flags.BlockSizeIndex(); !idx.IsValid() {
 		return lz4errors.ErrOptionInvalidBlockSize
@@ -257,7 +270,16 @@ const (
 	descriptorDictID   DescriptorFlags = 1 << 0
 )
 
-func (x DescriptorFlags) dictID() bool { return x&descriptorDictID != 0 }
+// DictID reports whether the descriptor holds a dictionary ID.
+func (x DescriptorFlags) DictID() bool { return x&descriptorDictID != 0 }
+
+// DictIDSet sets whether the descriptor holds a dictionary ID.
+func (x *DescriptorFlags) DictIDSet(v bool) {
+	*x &^= descriptorDictID
+	if v {
+		*x |= descriptorDictID
+	}
+}
 
 func descriptorChecksum(buf []byte) byte {
 	return byte(xxh32.ChecksumZero(buf) >> 8)
