@@ -12,8 +12,6 @@ import (
 	"github.com/shirou/gopsutil/v4/internal/common"
 )
 
-type MemoryInfoExStat struct{}
-
 type MemoryMapsStat struct{}
 
 func (*Process) TgidWithContext(_ context.Context) (int32, error) {
@@ -40,10 +38,6 @@ func (*Process) CPUAffinityWithContext(_ context.Context) ([]int32, error) {
 	return nil, common.ErrNotImplementedError
 }
 
-func (*Process) MemoryInfoExWithContext(_ context.Context) (*MemoryInfoExStat, error) {
-	return nil, common.ErrNotImplementedError
-}
-
 func (*Process) PageFaultsWithContext(_ context.Context) (*PageFaultsStat, error) {
 	return nil, common.ErrNotImplementedError
 }
@@ -65,4 +59,17 @@ func parseKinfoProc(buf []byte) (KinfoProc, error) {
 	br := bytes.NewReader(buf)
 	err := binary.Read(br, binary.LittleEndian, &k)
 	return k, err
+}
+
+// isSameProcessWithContext reports whether the PID still belongs to the process
+// p was created for. It returns true when the create time of p is not known.
+func (p *Process) isSameProcessWithContext(ctx context.Context) (bool, error) {
+	if p.createTime == 0 {
+		return true, nil
+	}
+	createTime, err := p.createTimeWithContext(ctx)
+	if err != nil {
+		return false, err
+	}
+	return createTime == p.createTime, nil
 }

@@ -73,6 +73,14 @@ func WithXYSteps(x, y int) Option {
 	}
 }
 
+// WithNiceTicks sets whether a linear X or Y axis labels round values
+// where they fall, rather than every xStep / yStep cells. See SetNiceTicks.
+func WithNiceTicks(x, y bool) Option {
+	return func(m *Model) {
+		m.xNice, m.yNice = x, y
+	}
+}
+
 // WithXScale sets the scale of the X axis. See SetXScale.
 func WithXScale(s Scale) Option {
 	return func(m *Model) {
@@ -121,5 +129,12 @@ func WithAutoYRange() Option {
 func WithMaxInterpolationPoints(n int) Option {
 	return func(m *Model) {
 		m.MaxInterpolationPoints = n
+	}
+}
+
+// WithY2Axis adds a right Y axis. See SetY2Axis.
+func WithY2Axis(a Axis) Option {
+	return func(m *Model) {
+		m.SetY2Axis(a)
 	}
 }

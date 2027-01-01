@@ -747,33 +747,34 @@ func (p *Process) OpenFilesWithContext(ctx context.Context) ([]OpenFilesStat, er
 			0, true, windows.DUPLICATE_SAME_ACCESS) != nil {
 			continue
 		}
-		// release the new handle
-		defer windows.CloseHandle(windows.Handle(file))
+		h := windows.Handle(file)
 
-		fileType, err := windows.GetFileType(windows.Handle(file))
+		fileType, err := windows.GetFileType(h)
 		if err != nil || fileType != windows.FILE_TYPE_DISK {
+			windows.CloseHandle(h)
 			continue
 		}
 
-		var fileName string
-		ch := make(chan struct{}, 1)
-
+		ch := make(chan string, 1)
 		go func() {
+			// Close the handle here, so it is also closed after a slow lookup.
+			defer windows.CloseHandle(h)
 			defer close(ch)
 			var buf [syscall.MAX_LONG_PATH]uint16
-			n, err := windows.GetFinalPathNameByHandle(windows.Handle(file), &buf[0], syscall.MAX_LONG_PATH, 0)
+			n, err := windows.GetFinalPathNameByHandle(h, &buf[0], syscall.MAX_LONG_PATH, 0)
 			if err != nil {
 				return
 			}
-
-			fileName = string(utf16.Decode(buf[:n]))
-			ch <- struct{}{}
+			ch <- string(utf16.Decode(buf[:n]))
 		}()
 
 		select {
-		case <-time.NewTimer(100 * time.Millisecond).C:
+		case <-time.After(100 * time.Millisecond):
 			continue
-		case <-ch:
+		case fileName, ok := <-ch:
+			if !ok {
+				continue
+			}
 			fileInfo, err := os.Stat(fileName)
 			if err != nil || fileInfo.IsDir() {
 				continue
@@ -782,7 +783,7 @@ func (p *Process) OpenFilesWithContext(ctx context.Context) ([]OpenFilesStat, er
 			if _, exists := fileExists[fileName]; !exists {
 				files = append(files, OpenFilesStat{
 					Path: fileName,
-					Fd:   uint64(file),
+					Fd:   uint64(handle.HandleValue),
 				})
 				fileExists[fileName] = true
 			}
@@ -810,8 +811,35 @@ func (*Process) SendSignalWithContext(_ context.Context, _ syscall.Signal) error
 	return common.ErrNotImplementedError
 }
 
+// openProcess opens the process with the given access rights. When the create
+// time of p is known, it also checks that the handle refers to the process p
+// was created for: Windows reuses PIDs quickly, so a Process kept after its
+// process exited can otherwise act on an unrelated process. The handle keeps
+// the PID from being reused until it is closed.
+func (p *Process) openProcess(access uint32) (windows.Handle, error) {
+	if p.createTime != 0 {
+		access |= processQueryInformation
+	}
+	h, err := windows.OpenProcess(access, false, uint32(p.Pid))
+	if err != nil {
+		return 0, err
+	}
+	if p.createTime != 0 {
+		var creation, exit, kernel, user windows.Filetime
+		if err := windows.GetProcessTimes(h, &creation, &exit, &kernel, &user); err != nil {
+			windows.CloseHandle(h)
+			return 0, err
+		}
+		if creation.Nanoseconds()/1000000 != p.createTime {
+			windows.CloseHandle(h)
+			return 0, ErrorProcessNotRunning
+		}
+	}
+	return h, nil
+}
+
 func (p *Process) SuspendWithContext(_ context.Context) error {
-	c, err := windows.OpenProcess(windows.PROCESS_SUSPEND_RESUME, false, uint32(p.Pid))
+	c, err := p.openProcess(windows.PROCESS_SUSPEND_RESUME)
 	if err != nil {
 		return err
 	}
@@ -827,7 +855,7 @@ func (p *Process) SuspendWithContext(_ context.Context) error {
 }
 
 func (p *Process) ResumeWithContext(_ context.Context) error {
-	c, err := windows.OpenProcess(windows.PROCESS_SUSPEND_RESUME, false, uint32(p.Pid))
+	c, err := p.openProcess(windows.PROCESS_SUSPEND_RESUME)
 	if err != nil {
 		return err
 	}
@@ -843,7 +871,7 @@ func (p *Process) ResumeWithContext(_ context.Context) error {
 }
 
 func (p *Process) TerminateWithContext(_ context.Context) error {
-	proc, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, uint32(p.Pid))
+	proc, err := p.openProcess(windows.PROCESS_TERMINATE)
 	if err != nil {
 		return err
 	}
@@ -853,12 +881,12 @@ func (p *Process) TerminateWithContext(_ context.Context) error {
 }
 
 func (p *Process) KillWithContext(_ context.Context) error {
-	process, err := os.FindProcess(int(p.Pid))
+	proc, err := p.openProcess(windows.PROCESS_TERMINATE)
 	if err != nil {
 		return err
 	}
-	defer process.Release()
-	return process.Kill()
+	defer windows.CloseHandle(proc)
+	return windows.TerminateProcess(proc, 1)
 }
 
 func (p *Process) EnvironWithContext(ctx context.Context) ([]string, error) {

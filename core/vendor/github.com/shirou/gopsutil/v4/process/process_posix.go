@@ -48,10 +48,10 @@ func getTerminalMap() (map[uint64]string, error) {
 	ptsPath := filepath.Join(devPath, "pts")
 	ptsd, err := os.Open(ptsPath)
 	if err != nil {
+		// FreeBSD only materialises /dev/pts while a pty is open. Fall back to
+		// legacy /dev/ttyp* when present, but do not discard the /dev/tty*
+		// entries already collected — those cover console terminals.
 		ptsnames, _ = filepath.Glob(filepath.Join(devPath, "ttyp*"))
-		if ptsnames == nil {
-			return nil, err
-		}
 		termfiles = append(termfiles, ptsnames...)
 	} else {
 		defer ptsd.Close()
@@ -140,12 +140,32 @@ func PidExistsWithContext(ctx context.Context, pid int32) (bool, error) {
 	return false, err
 }
 
-func (p *Process) SendSignalWithContext(_ context.Context, sig syscall.Signal) error {
+// SendSignalWithContext returns ErrorProcessNotRunning without sending the
+// signal when it finds that the PID has been reused by another process. It returns
+// os.ErrProcessDone when the process has exited and the PID is not reused.
+func (p *Process) SendSignalWithContext(ctx context.Context, sig syscall.Signal) error {
+	// Find the process before the check. On Linux, os.FindProcess holds a pidfd
+	// when it is available, so the signal cannot reach another process even if
+	// the PID is reused after the check. Without a pidfd, a short race remains
+	// between the check and the signal.
 	process, err := os.FindProcess(int(p.Pid))
 	if err != nil {
 		return err
 	}
 	defer process.Release()
+
+	same, err := p.isSameProcessWithContext(ctx)
+	if err != nil {
+		// The check also fails when the process has exited. Return
+		// os.ErrProcessDone in that case.
+		if sigErr := process.Signal(syscall.Signal(0)); errors.Is(sigErr, os.ErrProcessDone) {
+			return sigErr
+		}
+		return err
+	}
+	if !same {
+		return ErrorProcessNotRunning
+	}
 
 	err = process.Signal(sig)
 	if err != nil {

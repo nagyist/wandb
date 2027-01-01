@@ -20,6 +20,8 @@ import (
 	"github.com/shirou/gopsutil/v4/net"
 )
 
+type MemoryInfoExStat struct{}
+
 func pidsWithContext(ctx context.Context) ([]int32, error) {
 	var ret []int32
 	procs, err := ProcessesWithContext(ctx)
@@ -57,7 +59,7 @@ func (p *Process) NameWithContext(ctx context.Context) (string, error) {
 		}
 		if len(cmdlineSlice) > 0 {
 			extendedName := filepath.Base(cmdlineSlice[0])
-			if strings.HasPrefix(extendedName, p.name) {
+			if strings.HasPrefix(extendedName, name) {
 				name = extendedName
 			}
 		}
@@ -195,7 +197,9 @@ func (p *Process) GidsWithContext(_ context.Context) ([]uint32, error) {
 	}
 
 	gids := make([]uint32, 0, 3)
-	gids = append(gids, uint32(k.Rgid), uint32(k.Ngroups), uint32(k.Svgid))
+	// kinfo_proc has no ki_egid: the kernel stores the effective group id in
+	// ki_groups[0] and the supplementary groups after it.
+	gids = append(gids, uint32(k.Rgid), uint32(k.Groups[0]), uint32(k.Svgid))
 
 	return gids, nil
 }
@@ -342,6 +346,10 @@ func ProcessesWithContext(ctx context.Context) ([]*Process, error) {
 	}
 
 	return results, nil
+}
+
+func (*Process) MemoryInfoExWithContext(_ context.Context) (*MemoryInfoExStat, error) {
+	return nil, common.ErrNotImplementedError
 }
 
 func (*Process) NumFDsWithContext(_ context.Context) (int32, error) {

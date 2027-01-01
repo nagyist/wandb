@@ -1,5 +1,4 @@
 //go:build windows
-// +build windows
 
 package tea
 
@@ -34,7 +33,9 @@ func (p *Program) initInput() (err error) {
 
 	// Save output screen buffer state and enable VT processing.
 	if f, ok := p.output.(term.File); ok && term.IsTerminal(f.Fd()) {
-		p.ttyOutput = f
+		if p.ttyOutput == nil {
+			p.ttyOutput = f
+		}
 		p.previousOutputState, err = term.GetState(f.Fd())
 		if err != nil {
 			return fmt.Errorf("error getting terminal state: %w", err)
@@ -59,6 +60,9 @@ func (p *Program) initInput() (err error) {
 	return //nolint:nakedret
 }
 
-const suspendSupported = false
+const (
+	ttySupported     = true
+	suspendSupported = false
+)
 
 func suspendProcess() {}

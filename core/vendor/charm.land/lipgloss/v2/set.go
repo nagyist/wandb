@@ -89,16 +89,16 @@ func (s *Style) set(key propKey, value any) {
 	default:
 		if v, ok := value.(bool); ok { //nolint:nestif
 			if v {
-				s.attrs |= int(key)
+				s.attrs |= int64(key)
 			} else {
-				s.attrs &^= int(key)
+				s.attrs &^= int64(key)
 			}
-		} else if attrs, ok := value.(int); ok {
+		} else if attrs, ok := value.(int64); ok {
 			// bool attrs
-			if attrs&int(key) != 0 {
-				s.attrs |= int(key)
+			if attrs&int64(key) != 0 {
+				s.attrs |= int64(key)
 			} else {
-				s.attrs &^= int(key)
+				s.attrs &^= int64(key)
 			}
 		}
 	}
@@ -821,6 +821,8 @@ func (s Style) Hyperlink(link string, params ...string) Style {
 	s.set(linkKey, link)
 	if len(params) > 0 {
 		s.set(linkParamsKey, strings.Join(params, ":"))
+	} else {
+		s.unset(linkParamsKey)
 	}
 	return s
 }

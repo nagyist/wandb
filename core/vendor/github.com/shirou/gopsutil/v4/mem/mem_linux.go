@@ -353,6 +353,13 @@ func SwapMemoryWithContext(ctx context.Context) (*SwapMemoryStat, error) {
 	if err != nil {
 		return nil, fmt.Errorf("couldn't read %s: %w", filename, err)
 	}
+	// pswpin/pswpout are in pages of the kernel PAGE_SIZE.
+	pageSize := uint64(os.Getpagesize())
+	// Old behaviour: the other vmstat values were multiplied by 4 KiB.
+	pgScale, faultScale := uint64(4*1024), uint64(4*1024)
+	if v, ok := ctx.Value(WillBeDeletedOptInLinuxSwapVmstatUnits).(bool); ok && v {
+		pgScale, faultScale = 1024, 1 // pgpgin/pgpgout are KiB, faults are counts
+	}
 	for _, l := range lines {
 		fields := strings.Fields(l)
 		if len(fields) < 2 {
@@ -364,37 +371,37 @@ func SwapMemoryWithContext(ctx context.Context) (*SwapMemoryStat, error) {
 			if err != nil {
 				continue
 			}
-			ret.Sin = value * 4 * 1024
+			ret.Sin = value * pageSize
 		case "pswpout":
 			value, err := strconv.ParseUint(fields[1], 10, 64)
 			if err != nil {
 				continue
 			}
-			ret.Sout = value * 4 * 1024
+			ret.Sout = value * pageSize
 		case "pgpgin":
 			value, err := strconv.ParseUint(fields[1], 10, 64)
 			if err != nil {
 				continue
 			}
-			ret.PgIn = value * 4 * 1024
+			ret.PgIn = value * pgScale
 		case "pgpgout":
 			value, err := strconv.ParseUint(fields[1], 10, 64)
 			if err != nil {
 				continue
 			}
-			ret.PgOut = value * 4 * 1024
+			ret.PgOut = value * pgScale
 		case "pgfault":
 			value, err := strconv.ParseUint(fields[1], 10, 64)
 			if err != nil {
 				continue
 			}
-			ret.PgFault = value * 4 * 1024
+			ret.PgFault = value * faultScale
 		case "pgmajfault":
 			value, err := strconv.ParseUint(fields[1], 10, 64)
 			if err != nil {
 				continue
 			}
-			ret.PgMajFault = value * 4 * 1024
+			ret.PgMajFault = value * faultScale
 		}
 	}
 	return ret, nil
@@ -429,17 +436,18 @@ func calculateAvailVmem(ctx context.Context, ret *VirtualMemoryStat, retEx *ExVi
 
 	watermarkLow *= pagesize
 
-	availMemory := ret.Free - watermarkLow
 	pageCache := retEx.ActiveFile + retEx.InactiveFile
 	pageCache -= uint64(math.Min(float64(pageCache/2), float64(watermarkLow)))
-	availMemory += pageCache
+	availMemory := ret.Free + pageCache
 	availMemory += ret.Sreclaimable - uint64(math.Min(float64(ret.Sreclaimable/2.0), float64(watermarkLow)))
 
-	if availMemory < 0 {
-		availMemory = 0
+	// The kernel returns 0 if the final sum is negative.
+	// These values are uint64, so subtract the low watermark last.
+	if availMemory <= watermarkLow {
+		return 0
 	}
 
-	return availMemory
+	return availMemory - watermarkLow
 }
 
 const swapsFilename = "swaps"
@@ -512,7 +520,7 @@ func parseSwapsFile(ctx context.Context, r io.Reader) ([]*SwapDevice, error) {
 		}
 
 		swapDevices = append(swapDevices, &SwapDevice{
-			Name:      fields[nameCol],
+			Name:      unescapeSwapName(fields[nameCol]),
 			UsedBytes: usedKiB * 1024,
 			FreeBytes: (totalKiB - usedKiB) * 1024,
 		})
@@ -523,4 +531,26 @@ func parseSwapsFile(ctx context.Context, r io.Reader) ([]*SwapDevice, error) {
 	}
 
 	return swapDevices, nil
+}
+
+// unescapeSwapName decodes the \ooo octal escapes the kernel writes in
+// /proc/swaps for a space, tab, newline or backslash in a swap file path
+// (for example "/swap\040file" for "/swap file").
+func unescapeSwapName(name string) string {
+	if !strings.Contains(name, `\`) {
+		return name
+	}
+	buf := make([]byte, 0, len(name))
+	for i := 0; i < len(name); i++ {
+		if name[i] == '\\' && i+3 < len(name) &&
+			name[i+1] >= '0' && name[i+1] <= '3' &&
+			name[i+2] >= '0' && name[i+2] <= '7' &&
+			name[i+3] >= '0' && name[i+3] <= '7' {
+			buf = append(buf, (name[i+1]-'0')<<6|(name[i+2]-'0')<<3|(name[i+3]-'0'))
+			i += 3
+			continue
+		}
+		buf = append(buf, name[i])
+	}
+	return string(buf)
 }
