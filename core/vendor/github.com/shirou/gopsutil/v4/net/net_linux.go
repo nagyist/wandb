@@ -414,7 +414,9 @@ func connectionsPidMaxWithoutUidsWithContext(ctx context.Context, kind string, p
 }
 
 // connectionDedupKey builds a key to deduplicate connections.
-// For inet sockets, the tuple (type, src, dst, status) is sufficient.
+// For inet sockets, the tuple (type, src, dst, status) plus the inode is
+// used: sockets bound with SO_REUSEPORT (or SO_REUSEADDR for UDP) share the
+// same tuple, and only the inode tells them apart.
 // For unix sockets, unnamed sockets share the same empty address,
 // so pid, fd, and inode must be included to avoid incorrect deduplication.
 // The inode is especially important when pid/fd are unavailable (e.g.,
@@ -423,7 +425,7 @@ func connectionDedupKey(family uint32, c connTmp) string {
 	if family == syscall.AF_UNIX {
 		return fmt.Sprintf("%d-%d-%s-%d-%s:%d-%s:%d-%s", c.pid, c.fd, c.inode, c.sockType, c.laddr.IP, c.laddr.Port, c.raddr.IP, c.raddr.Port, c.status)
 	}
-	return fmt.Sprintf("%d-%s:%d-%s:%d-%s", c.sockType, c.laddr.IP, c.laddr.Port, c.raddr.IP, c.raddr.Port, c.status)
+	return fmt.Sprintf("%s-%d-%s:%d-%s:%d-%s", c.inode, c.sockType, c.laddr.IP, c.laddr.Port, c.raddr.IP, c.raddr.Port, c.status)
 }
 
 func statsFromInodesWithContext(ctx context.Context, root string, pid int32, tmap []netConnectionKindType, inodes map[string][]inodeMap, skipUids bool) ([]ConnectionStat, error) {
@@ -681,10 +683,15 @@ func Reverse(s []byte) []byte {
 	return s
 }
 
-// parseIPv6HexString parse array of bytes to IPv6 string
+// parseIPv6HexString parse array of bytes to IPv6 string.
+// The kernel prints the address as four 32-bit words in host byte order,
+// so the bytes of each word only need reversing on little-endian hosts.
 func parseIPv6HexString(src []byte) (net.IP, error) {
 	if len(src) != 16 {
 		return nil, errors.New("invalid IPv6 string")
+	}
+	if !common.IsLittleEndian() {
+		return net.IP(src), nil
 	}
 
 	buf := make([]byte, 0, 16)
@@ -777,16 +784,27 @@ func processUnix(file string, kind netConnectionKindType, inodes map[string][]in
 	var ret []connTmp
 	// skip first line
 	for _, line := range lines[1:] {
-		tokens := strings.Fields(string(line))
+		lineStr := string(line)
+		tokens := strings.Fields(lineStr)
 		if len(tokens) < 7 {
 			continue
 		}
 		st, err := strconv.ParseInt(tokens[4], 10, 32)
 		if err != nil {
-			return nil, err
+			// The kernel prints socket paths verbatim, so a path containing a
+			// newline shows up as an extra line. Skip it instead of failing.
+			continue
 		}
 
 		inode := tokens[6]
+
+		// Skip the seven metadata fields without splitting the socket path.
+		path := lineStr
+		for _, token := range tokens[:7] {
+			_, path, _ = strings.Cut(path, token)
+		}
+		// The kernel adds one separator space; any further spaces belong to the path.
+		path = strings.TrimPrefix(path, " ")
 
 		var pairs []inodeMap
 		pairs, exists := inodes[inode]
@@ -798,10 +816,6 @@ func processUnix(file string, kind netConnectionKindType, inodes map[string][]in
 		for _, pair := range pairs {
 			if filterPid > 0 && filterPid != pair.pid {
 				continue
-			}
-			var path string
-			if len(tokens) == 8 {
-				path = tokens[len(tokens)-1]
 			}
 			ret = append(ret, connTmp{
 				fd:       pair.fd,

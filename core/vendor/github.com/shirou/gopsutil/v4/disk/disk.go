@@ -10,6 +10,14 @@ import (
 
 var invoke common.Invoker = common.Invoke{}
 
+// WillBeDeletedOptInWindowsIOTimeMs is a context key to get ReadTime and
+// WriteTime of IOCounters in milliseconds on Windows. It has no effect on
+// other platforms. Milliseconds will be the default when psutil fixes the
+// same bug, or in Feb. 2027 at the latest. This constant will be removed then.
+// See https://github.com/giampaolo/psutil/issues/3002
+// See https://github.com/shirou/gopsutil/issues/2160
+const WillBeDeletedOptInWindowsIOTimeMs = "optInWindowsIOTimeMs"
+
 type Warnings = common.Warnings
 
 type UsageStat struct {
@@ -91,7 +99,7 @@ func SerialNumber(name string) (string, error) {
 }
 
 // Label returns label of given device or empty string on error.
-// Name of device is expected, eg. /dev/sda
+// A device name relative to /dev is expected, eg. sda or disk/by-uuid/<uuid>
 // Supports label based on devicemapper name
 // See https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-block-dm
 func Label(name string) (string, error) {

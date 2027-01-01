@@ -131,9 +131,9 @@ func WithoutRenderer() ProgramOption {
 //		return msg
 //	}
 //
-//	p := tea.NewProgram(Model{}, tea.WithFilter(filter));
+//	p := tea.NewProgram(myModel{}, tea.WithFilter(filter))
 //
-//	if _,err := p.Run(); err != nil {
+//	if _, err := p.Run(); err != nil {
 //		fmt.Println("Error running program:", err)
 //		os.Exit(1)
 //	}
@@ -152,14 +152,34 @@ func WithFPS(fps int) ProgramOption {
 	}
 }
 
+// WithImageProtocol sets how images are drawn, instead of detecting what the
+// terminal supports. Use it when detection picks the wrong protocol for your
+// terminal. Inside tmux, Kitty graphics are sent through tmux's passthrough,
+// which needs "set -g allow-passthrough on" in the tmux configuration.
+//
+// Example:
+//
+//	```go
+//	p := tea.NewProgram(model{}, tea.WithImageProtocol(tea.ImageProtocolSixel))
+//	```
+func WithImageProtocol(protocol ImageProtocol) ProgramOption {
+	return func(p *Program) {
+		p.imageProtocol = protocol
+	}
+}
+
 // WithColorProfile sets the color profile that the program will use. This is
 // useful when you want to force a specific color profile. By default, Bubble
 // Tea will try to detect the terminal's color profile from environment
 // variables and terminfo capabilities. Use [tea.WithEnvironment] to set custom
 // environment variables.
+//
+// A profile set with this option is not upgraded when the terminal reports
+// that it supports more colors.
 func WithColorProfile(profile colorprofile.Profile) ProgramOption {
 	return func(p *Program) {
 		p.profile = &profile
+		p.forcedProfile = true
 	}
 }
 

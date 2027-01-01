@@ -1,5 +1,4 @@
 //go:build darwin || dragonfly || freebsd || linux || netbsd || openbsd || solaris || aix || zos
-// +build darwin dragonfly freebsd linux netbsd openbsd solaris aix zos
 
 package tea
 
@@ -27,14 +26,17 @@ func (p *Program) initInput() (err error) {
 		p.checkOptimizedMovements(p.previousTtyInputState)
 	}
 
-	if f, ok := p.output.(term.File); ok && term.IsTerminal(f.Fd()) {
+	if f, ok := p.output.(term.File); ok && p.ttyOutput == nil && term.IsTerminal(f.Fd()) {
 		p.ttyOutput = f
 	}
 
 	return nil
 }
 
-const suspendSupported = true
+const (
+	ttySupported     = true
+	suspendSupported = true
+)
 
 // Send SIGTSTP to the entire process group.
 func suspendProcess() {

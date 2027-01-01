@@ -21,6 +21,10 @@ a high-performance cell-based renderer, built-in color downsampling,
 declarative views, high-fidelity keyboard and mouse handling, native clipboard
 support, and more.
 
+```bash
+go get charm.land/bubbletea/v2@latest
+```
+
 To get started, see the tutorial below, the [examples][examples], the
 [docs][docs], and some common [resources](#libraries-we-use-with-bubble-tea).
 
@@ -85,7 +89,7 @@ state and three simple methods on that model:
 
 ### The Model
 
-So let's start by defining our model which will store our application's state.
+So let's start by defining our model, which will store our application's state.
 It can be any type, but a `struct` usually makes the most sense.
 
 ```go
@@ -96,11 +100,10 @@ type model struct {
 }
 ```
 
-## Initialization
+### Initialization
 
-Next, we’ll define our application’s initial state. `Init` can return a `Cmd`
-that could perform some initial I/O. For now, we don’t need to do any I/O, so
-for the command, we’ll just return `nil`, which translates to “no command.”
+Next, we’ll define our application’s initial state. Here, `initialModel()`
+returns the initial model, but we could also define the model as a variable.
 
 ```go
 func initialModel() model {
@@ -109,17 +112,16 @@ func initialModel() model {
 		choices:  []string{"Buy carrots", "Buy celery", "Buy kohlrabi"},
 
 		// A map which indicates which choices are selected. We're using
-		// the  map like a mathematical set. The keys refer to the indexes
+		// the map like a mathematical set. The keys refer to the indexes
 		// of the `choices` slice, above.
 		selected: make(map[int]struct{}),
 	}
 }
 ```
 
-After that, we’ll define our application’s initial state in the `Init` method. `Init`
-can return a `Cmd` that could perform some initial I/O. For now, we don't need
-to do any I/O, so for the command, we'll just return `nil`, which translates to
-"no command."
+After that, we’ll define the `Init` method. `Init` can return a `Cmd` that
+could perform some initial I/O. For now, we don’t need to do any I/O, so for
+the command, we’ll just return `nil`, which translates to “no command.”
 
 ```go
 func (m model) Init() tea.Cmd {
@@ -130,8 +132,8 @@ func (m model) Init() tea.Cmd {
 
 ### The Update Method
 
-Next up is the update method. The update function is called when “things
-happen.” Its job is to look at what has happened and return an updated model in
+Next up is the update method. The update function is called when "things
+happen." Its job is to look at what has happened and return an updated model in
 response. It can also return a `Cmd` to make more things happen, but for now
 don't worry about that part.
 
@@ -267,6 +269,65 @@ there are [Go Docs][docs].
 [examples]: https://github.com/charmbracelet/bubbletea/tree/main/examples
 [docs]: https://pkg.go.dev/charm.land/bubbletea/v2?tab=doc
 
+## Images
+
+A view can show pictures. Put an `image.Image` in `View.Images`, with its
+position and size in cells:
+
+```go
+func (m model) View() tea.View {
+    v := tea.NewView("Look at this cat!" + strings.Repeat("\n", 5))
+    v.Images = []tea.Image{{Image: m.cat, X: 20, Width: 12, Height: 6}}
+    return v
+}
+```
+
+Bubble Tea draws it the best way the terminal supports: with the Kitty
+graphics protocol in kitty, Ghostty and Rex, iTerm2 inline images in iTerm2 and
+WezTerm, or Sixel in foot, xterm, Windows Terminal, and others. Any other
+terminal gets colored half blocks, so images show up everywhere. An image
+covers the text in its cells and is cut off at the edges of the view. To move
+it, change `X` and `Y`. To remove it, leave it out of the view.
+
+Inside tmux, Kitty graphics go through tmux's passthrough, which needs `set -g
+allow-passthrough on`. tmux draws Sixel images itself when both it and the
+terminal it runs in support them, which takes passthrough to find out too.
+Without it, images are drawn with half blocks, as they are inside GNU screen.
+
+See the [image example][image] and the [docs][image-docs] for more.
+
+[image]: https://github.com/charmbracelet/bubbletea/tree/main/examples/image
+[image-docs]: https://pkg.go.dev/charm.land/bubbletea/v2#Image
+
+## Desktop Notifications
+
+Return `tea.Notify` from `Update` to show a desktop notification, for example
+when a long task finishes while the user is in another window:
+
+```go
+case buildDoneMsg:
+    return m, tea.Notify("Build finished", "3 tests failed")
+```
+
+Bubble Tea picks the right escape sequence for the terminal: Kitty's OSC 99,
+the OSC 777 used by Ghostty, WezTerm, foot, urxvt and VTE terminals, or
+iTerm2's OSC 9. Windows Terminal shows OSC 777 notifications from version 1.26
+when `compatibility.allowOSC777` is turned on in its settings. Bubble Tea goes
+by environment variables such as `TERM_PROGRAM`, and asks the terminal only
+when the first notification is sent, so programs that never notify send
+nothing extra. Use `tea.RequestNotificationSupport` to find out ahead of time.
+Where nothing is supported, `Notify` does nothing and prints nothing. Inside tmux the
+notification is passed through to the outer terminal, which needs
+`set -g allow-passthrough on`.
+
+Use `tea.SendNotification` with a `tea.Notification` for more options: an
+`ID` to get a `tea.NotificationClickedMsg` when the user clicks it (Kitty
+only), `OnlyWhenUnfocused` to skip it while the user is looking at the
+terminal, `Urgency`, and an `Icon` image (Kitty only). See the
+[notify example][notify].
+
+[notify]: https://github.com/charmbracelet/bubbletea/tree/main/examples/notify
+
 ## Debugging
 
 ### Debugging with Delve
@@ -291,6 +352,10 @@ Additionally, we pass in `--api-version=2` because delve defaults to version 1
 for backwards compatibility reasons. However, delve recommends using version 2
 for all new development and some clients may no longer work with version 1.
 For more information, see the [Delve documentation](https://github.com/go-delve/delve/tree/master/Documentation/api).
+
+If you stop the debugger before the program quits, the program can't restore
+the terminal, which may leave the cursor hidden, for example. To fix that, run
+`tput rmcup; reset`.
 
 ### Logging Stuff
 

@@ -24,6 +24,8 @@ import (
 	"github.com/shirou/gopsutil/v4/net"
 )
 
+type MemoryInfoExStat struct{}
+
 func pidsWithContext(ctx context.Context) ([]int32, error) {
 	var ret []int32
 	procs, err := ProcessesWithContext(ctx)
@@ -61,7 +63,7 @@ func (p *Process) NameWithContext(ctx context.Context) (string, error) {
 		}
 		if len(cmdlineSlice) > 0 {
 			extendedName := filepath.Base(cmdlineSlice[0])
-			if strings.HasPrefix(extendedName, p.name) {
+			if strings.HasPrefix(extendedName, name) {
 				name = extendedName
 			}
 		}
@@ -212,7 +214,7 @@ func (p *Process) GidsWithContext(_ context.Context) ([]uint32, error) {
 	}
 
 	gids := make([]uint32, 0, 3)
-	gids = append(gids, uint32(k.Rgid), uint32(k.Ngroups), uint32(k.Svgid))
+	gids = append(gids, uint32(k.Rgid), uint32(k.Gid), uint32(k.Svgid))
 
 	return gids, nil
 }
@@ -317,6 +319,10 @@ func (p *Process) ChildrenWithContext(ctx context.Context) ([]*Process, error) {
 	}
 	sort.Slice(ret, func(i, j int) bool { return ret[i].Pid < ret[j].Pid })
 	return ret, nil
+}
+
+func (*Process) MemoryInfoExWithContext(_ context.Context) (*MemoryInfoExStat, error) {
+	return nil, common.ErrNotImplementedError
 }
 
 func (*Process) ConnectionsWithContext(_ context.Context) ([]net.ConnectionStat, error) {

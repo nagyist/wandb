@@ -290,6 +290,9 @@ func (s Style) borderBlend(width, height int, colors ...color.Color) *borderBlen
 		(height+width+2)*2,
 		colors...,
 	)
+	if len(gradient) == 0 {
+		return nil
+	}
 
 	// Rotate array forward or reverse based on the offset if provided.
 	if r := -s.getAsInt(borderForegroundBlendOffsetKey); r != 0 {
@@ -421,7 +424,8 @@ func (s Style) applyBorder(str string) string {
 	var blend *borderBlend
 	if len(blendFG) > 0 {
 		blend = s.borderBlend(width, len(lines), blendFG...)
-	} else {
+	}
+	if blend == nil {
 		topFG = s.getAsColor(borderTopForegroundKey)
 		rightFG = s.getAsColor(borderRightForegroundKey)
 		bottomFG = s.getAsColor(borderBottomForegroundKey)
@@ -512,7 +516,11 @@ func renderHorizontalEdge(left, middle, right string, width int) string {
 	for i := 0; i < width-leftWidth-rightWidth; {
 		r := runes[j]
 		out.WriteRune(r)
-		i += ansi.StringWidth(string(r))
+		runeWidth := ansi.StringWidth(string(r))
+		if runeWidth < 1 {
+			runeWidth = 1
+		}
+		i += runeWidth
 		j++
 		if j >= len(runes) {
 			j = 0

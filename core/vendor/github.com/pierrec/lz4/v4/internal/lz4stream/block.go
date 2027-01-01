@@ -22,10 +22,11 @@ type Blocks struct {
 // abandon it mid-stream; it has its own error and its own copy of the
 // frame so that it cannot affect the next read.
 type asyncReader struct {
-	mu    sync.Mutex
-	err   error
-	data  chan []byte // uncompressed blocks, in order
-	frame Frame       // copy of the frame: an abandoned reader must not touch the next frame's scratch space, flags, or checksum
+	mu      sync.Mutex
+	err     error
+	data    chan []byte   // uncompressed blocks, in order
+	stopped chan struct{} // closed once the read loop no longer uses the source
+	frame   Frame         // copy of the frame: an abandoned reader must not touch the next frame's scratch space, flags, or checksum
 }
 
 // fail keeps the first error; the read loop stops once one is set.
@@ -92,14 +93,21 @@ func (b *Blocks) initW(f *Frame, dst io.Writer, num int) {
 	}()
 }
 
-func (b *Blocks) close(f *Frame, num int) error {
+// StopR abandons a concurrent read and waits until its goroutines no longer
+// use the source, so the caller may reuse it.
+func (b *Blocks) StopR() {
 	if r := b.reader; r != nil {
-		// abandon the read: fail stops the read loop at its next block,
+		// fail stops the read loop at its next block,
 		// drain unblocks the goroutines and returns their buffers
 		b.reader = nil
 		r.fail(errAbandoned)
 		go r.drain()
+		<-r.stopped
 	}
+}
+
+func (b *Blocks) close(f *Frame, num int) error {
+	b.StopR()
 	if num == 1 {
 		if b.Block != nil {
 			b.Block.Close(f)
@@ -136,7 +144,7 @@ func (b *Blocks) ErrorR() error {
 //
 // If not in concurrent mode, the uncompressed block is b.Block and the returned error
 // needs to be checked.
-func (b *Blocks) initR(f *Frame, num int, src io.Reader) (chan []byte, error) {
+func (b *Blocks) initR(f *Frame, num int, src io.Reader, dict []byte) (chan []byte, error) {
 	size := f.BlockSizeIndex()
 	if num == 1 {
 		b.Blocks = nil
@@ -147,7 +155,7 @@ func (b *Blocks) initR(f *Frame, num int, src io.Reader) (chan []byte, error) {
 	blocks := make(chan chan []byte, num)
 	// data receives the uncompressed blocks.
 	data := make(chan []byte)
-	r := &asyncReader{data: data, frame: *f}
+	r := &asyncReader{data: data, stopped: make(chan struct{}), frame: *f}
 	r.frame.Blocks = Blocks{}
 	b.reader = r
 	f = &r.frame
@@ -175,8 +183,10 @@ func (b *Blocks) initR(f *Frame, num int, src io.Reader) (chan []byte, error) {
 			blocks <- c
 			go func() {
 				defer block.Close(f)
-				buf, err := block.Uncompress(f, size.Get(), nil, false)
+				dst := size.Get()
+				buf, err := block.Uncompress(f, dst, dict, false)
 				if err != nil {
+					lz4block.Put(dst)
 					r.fail(err)
 					// Close the block channel to indicate an error.
 					close(c)
@@ -185,6 +195,7 @@ func (b *Blocks) initR(f *Frame, num int, src io.Reader) (chan []byte, error) {
 				}
 			}()
 		}
+		close(r.stopped)
 		// End the collection loop and the data channel.
 		c := make(chan []byte)
 		blocks <- c
@@ -216,6 +227,7 @@ func (b *Blocks) initR(f *Frame, num int, src io.Reader) (chan []byte, error) {
 			}
 			if skipBlocks {
 				// A previous error has occurred, skipping remaining channels.
+				lz4block.Put(buf)
 				continue
 			}
 			// Perform checksum now as the blocks are received in order.
@@ -279,20 +291,38 @@ func (b *FrameDataBlock) Close(f *Frame) {
 
 // Block compression errors are ignored since the buffer is sized appropriately.
 func (b *FrameDataBlock) Compress(f *Frame, src []byte, level lz4block.CompressionLevel) *FrameDataBlock {
+	return b.CompressWithDict(f, src, level, nil, nil)
+}
+
+// CompressWithDict compresses src with dict, if set, using c, which must then
+// be non-nil and is reused across blocks so that dict is indexed once. level
+// must not be CCompatFast or a CCompatHC level with dict.
+func (b *FrameDataBlock) CompressWithDict(f *Frame, src []byte, level lz4block.CompressionLevel, c *lz4block.DictCompressor, dict []byte) *FrameDataBlock {
 	data := b.data
 	if f.isLegacy() {
 		data = data[:cap(data)]
 	} else {
 		data = data[:len(src)] // trigger the incompressible flag in CompressBlock
+		if level == lz4block.CCompatFast || level.IsCCompatHC() {
+			// As in the C library's LZ4F_makeBlock, which stores a block
+			// raw unless it compresses to less than its size.
+			data = data[:len(src)-1]
+		}
 	}
 	var n int
-	switch level {
-	case lz4block.Fast:
+	switch {
+	case len(dict) > 0:
+		n, _ = c.CompressBlock(src, data, dict, level)
+	case level == lz4block.Fast:
 		n, _ = lz4block.CompressBlock(src, data)
-	case lz4block.CCompatFast:
+	case level == lz4block.CCompatFast:
 		n, _ = lz4block.CompressBlockCCompat(src, data)
 	default:
-		n, _ = lz4block.CompressBlockHC(src, data, level)
+		if level.IsCCompatHC() {
+			n, _ = lz4block.CompressBlockCCompatHC(src, data, int(level))
+		} else {
+			n, _ = lz4block.CompressBlockHC(src, data, level)
+		}
 	}
 	if n == 0 {
 		b.Size.UncompressedSet(true)
@@ -319,11 +349,11 @@ func (b *FrameDataBlock) Write(f *Frame, dst io.Writer) error {
 	f.size += uint64(len(b.src))
 	buf := f.buf[:]
 	binary.LittleEndian.PutUint32(buf, uint32(b.Size))
-	if _, err := dst.Write(buf[:4]); err != nil {
+	if _, err := WriteAll(dst, buf[:4]); err != nil {
 		return err
 	}
 
-	if _, err := dst.Write(b.Data); err != nil {
+	if _, err := WriteAll(dst, b.Data); err != nil {
 		return err
 	}
 
@@ -331,7 +361,7 @@ func (b *FrameDataBlock) Write(f *Frame, dst io.Writer) error {
 		return nil
 	}
 	binary.LittleEndian.PutUint32(buf, b.Checksum)
-	_, err := dst.Write(buf[:4])
+	_, err := WriteAll(dst, buf[:4])
 	return err
 }
 
@@ -347,11 +377,11 @@ func (b *FrameDataBlock) Read(f *Frame, src io.Reader, cum uint32) (uint32, erro
 	}
 	var read int // bytes of block data already read
 	if f.isLegacy() {
-		switch x {
-		case frameMagicLegacy:
+		switch {
+		case x == frameMagicLegacy:
 			// Concatenated legacy frame.
 			return b.Read(f, src, cum)
-		case cum:
+		case x == cum:
 			// Only works in non concurrent mode, for concurrent mode
 			// it is handled separately.
 			// Linux kernel format appends the total uncompressed size at
@@ -363,6 +393,10 @@ func (b *FrameDataBlock) Read(f *Frame, src io.Reader, cum uint32) (uint32, erro
 				return x, err
 			}
 			read = 1
+		case x == frameMagic || x>>4 == frameSkipMagic>>4:
+			// The magic number of another frame also ends a legacy frame.
+			f.Next = x
+			return 0, lz4errors.ErrEndOfStream
 		}
 	} else if x == 0 {
 		// Marker for end of stream.

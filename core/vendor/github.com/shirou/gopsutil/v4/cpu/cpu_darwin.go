@@ -114,7 +114,7 @@ func InfoWithContext(_ context.Context) ([]InfoStat, error) {
 	c.CacheSize = int32(cacheSize)
 	c.VendorID, _ = unix.Sysctl("machdep.cpu.vendor")
 
-	v, err := getFrequency()
+	v, err := getFrequency(c.ModelName)
 	if err == nil {
 		c.Mhz = v
 	}
@@ -142,7 +142,9 @@ func perCPUTimes(sys *common.SystemLib) ([]TimesStat, error) {
 	var count, ncpu uint32
 	var cpuload *hostCpuLoadInfoData
 
-	status := sys.HostProcessorInfo(sys.MachHostSelf(), processorCpuLoadInfo,
+	host := sys.MachHostSelf()
+	defer sys.MachPortDeallocate(sys.MachTaskSelf(), host)
+	status := sys.HostProcessorInfo(host, processorCpuLoadInfo,
 		&ncpu, unsafe.Pointer(&cpuload), &count)
 
 	if status != common.KERN_SUCCESS {
@@ -176,7 +178,9 @@ func allCPUTimes(sys *common.SystemLib) ([]TimesStat, error) {
 	var cpuload hostCpuLoadInfoData
 	count := uint32(cpuStateMax)
 
-	status := sys.HostStatistics(sys.MachHostSelf(), common.HOST_CPU_LOAD_INFO,
+	host := sys.MachHostSelf()
+	defer sys.MachPortDeallocate(sys.MachTaskSelf(), host)
+	status := sys.HostStatistics(host, common.HOST_CPU_LOAD_INFO,
 		unsafe.Pointer(&cpuload), &count)
 
 	if status != common.KERN_SUCCESS {
